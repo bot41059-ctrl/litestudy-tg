@@ -36,23 +36,17 @@ def install_ffmpeg():
         run_cmd(["apt-get", "-qq", "install", "-y", "ffmpeg", "wget", "tar", "unzip"])
 
 
-def install_nm3u8dl_re():
-    target = os.path.join(BASE_DIR, "N_m3u8DL-RE")
-    if os.path.exists(target) or shutil.which("N_m3u8DL-RE"):
-        print("N_m3u8DL-RE already installed.")
-        return
-    url = "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.6.0-beta/N_m3u8DL-RE_v0.6.0-beta_linux-x64_20260629.tar.gz"
+def _test_binary(path, args):
     try:
-        rel = requests.get("https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest", timeout=10).json()
-        for asset in rel.get("assets", []):
-            if "linux-x64" in asset["name"].lower() and asset["name"].endswith(".tar.gz"):
-                url = asset["browser_download_url"]
-                break
+        res = subprocess.run([path] + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=10)
+        return res.returncode == 0
     except Exception:
-        pass
+        return False
 
-    print("Downloading N_m3u8DL-RE:", url)
+
+def _download_and_extract_nm(url, target):
     tgz_path = os.path.join(BASE_DIR, "nm_tmp.tar.gz")
+    print("Downloading N_m3u8DL-RE:", url)
     r = requests.get(url, timeout=90)
     r.raise_for_status()
     with open(tgz_path, "wb") as f:
@@ -65,6 +59,47 @@ def install_nm3u8dl_re():
                 break
     os.chmod(target, os.stat(target).st_mode | stat.S_IEXEC)
     os.remove(tgz_path)
+
+
+def install_nm3u8dl_re():
+    target = os.path.join(BASE_DIR, "N_m3u8DL-RE")
+    if os.path.exists(target):
+        if _test_binary(target, ["--version"]):
+            print("N_m3u8DL-RE already installed and working.")
+            return
+        print("Existing N_m3u8DL-RE crashed/failed (--version). Replacing with Colab-compatible build...")
+        try:
+            os.remove(target)
+        except Exception:
+            pass
+
+    # On Google Colab (.NET 9+ NativeAOT binaries > v0.2.1-beta crash with SIGSEGV -11
+    # due to container cgroup /memory.max lookup), v0.2.1-beta runs cleanly.
+    v021_url = "https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.2.1-beta/N_m3u8DL-RE_Beta_linux-x64_20240828.tar.gz"
+    candidates = [v021_url]
+    if not os.path.exists("/content"):
+        try:
+            rel = requests.get("https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest", timeout=10).json()
+            for asset in rel.get("assets", []):
+                if "linux-x64" in asset["name"].lower() and asset["name"].endswith(".tar.gz"):
+                    candidates.insert(0, asset["browser_download_url"])
+                    break
+        except Exception:
+            pass
+
+    for url in candidates:
+        try:
+            _download_and_extract_nm(url, target)
+            if _test_binary(target, ["--version"]):
+                print("N_m3u8DL-RE verified OK!")
+                return
+            print("Downloaded N_m3u8DL-RE failed --version check, trying fallback...")
+            if os.path.exists(target):
+                os.remove(target)
+        except Exception as e:
+            print("Failed downloading N_m3u8DL-RE candidate:", e)
+
+    raise RuntimeError("Could not install a working N_m3u8DL-RE binary.")
 
 
 def install_mp4decrypt():

@@ -1,0 +1,8 @@
+# Python dependencies for PW Pro Ultra Engine + Telegram MTProto Uploader
+# On Google Colab / Linux, also run `python setup_colab.py` to install
+# ffmpeg, N_m3u8DL-RE, mp4decrypt (Bento4), and cloudflared automatically.
+flask>=3.0.0
+requests>=2.31.0
+psutil>=5.9.0
+pyrofork>=2.3.43
+tgcrypto>=1.2.5

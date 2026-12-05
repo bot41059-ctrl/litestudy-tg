@@ -2945,7 +2945,7 @@ HTML_TEMPLATE = """
 
 def log(msg):
     with state_lock:
-        print(msg)
+        print(msg, flush=True)
         dl_state["logs"].append(msg)
         if len(dl_state["logs"]) > 250: dl_state["logs"].pop(0)
 
@@ -3528,6 +3528,7 @@ def orchestrator_single(payload, queue_item=None):
     custom_origin = (payload.get('origin') or '').strip()
     custom_referer = (payload.get('referer') or '').strip()
     custom_ua = (payload.get('userAgent') or '').strip()
+    custom_cookie = (payload.get('cookie') or '').strip()
     header_mode = str(payload.get('headerMode', 'clean')).lower()
     if "litestudys.site" in url.lower() and header_mode != 'litestudys':
         header_mode = 'litestudys'
@@ -3764,6 +3765,8 @@ def orchestrator_single(payload, queue_item=None):
             cmd.extend(["-H", f"Origin: {custom_origin}"])
         if custom_referer and "cloudfront.net" not in url.lower():
             cmd.extend(["-H", f"Referer: {custom_referer}"])
+    if custom_cookie:
+        cmd.extend(["-H", f"Cookie: {custom_cookie}"])
 
     if quality.lower() == 'best':
         cmd.extend(["--select-video", "for=best"])
@@ -3811,6 +3814,8 @@ def orchestrator_single(payload, queue_item=None):
             else:
                 if custom_origin: direct_hdrs["Origin"] = custom_origin
                 if custom_referer: direct_hdrs["Referer"] = custom_referer
+            if custom_cookie:
+                direct_hdrs["Cookie"] = custom_cookie
 
             log(f"[DIRECT FILE] Downloading progressive {format_type.upper()} file...")
             resp = requests.get(url, headers=direct_hdrs, stream=True, timeout=30, allow_redirects=True)
@@ -3855,12 +3860,18 @@ def orchestrator_single(payload, queue_item=None):
                 log(f"[ERROR] Direct file HTTP {resp.status_code}")
                 process.returncode = resp.status_code
 
+        quality_fallback_used = False
+        skip_refresh_once = False
+        last_error_line = ""
+        nm_env = os.environ.copy()
+        nm_env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1"
+
         for token_round in ([] if is_direct_progressive else range(MAX_TOKEN_REFRESHES)):
             if dl_state["cancel_requested"]:
                 break
 
             # --- Token refresh on round > 0 ---
-            if token_round > 0:
+            if token_round > 0 and not skip_refresh_once:
                 if not sig_key_url:
                     log("[TOKEN REFRESH] No refresh URL available — stopping.")
                     break
@@ -3891,7 +3902,8 @@ def orchestrator_single(payload, queue_item=None):
                 time.sleep(1.5)
 
             log(f"[ENGINE] Starting download round {token_round + 1}...")
-            process = subprocess.Popen(cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=8192)
+            skip_refresh_once = False
+            process = subprocess.Popen(cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=8192, env=nm_env)
             with state_lock: dl_state["current_pid"] = process.pid
 
             current_vid_perc = 0.0
@@ -3900,6 +3912,7 @@ def orchestrator_single(payload, queue_item=None):
             last_reported_file_prog = 0.0
             remainder = ""
             round_has_403 = False
+            round_no_stream = False
 
             while True:
                 with state_lock:
@@ -3910,7 +3923,11 @@ def orchestrator_single(payload, queue_item=None):
 
                 chunk = process.stdout.read(1024)
                 if not chunk and process.poll() is not None:
-                    if remainder.strip(): log(remainder.strip())
+                    if remainder.strip():
+                        rem = remainder.strip()
+                        log(rem)
+                        if any(k in rem.lower() for k in ("error", "fail", "forbidden", "403", "404", "exception", "no stream", "not match")):
+                            last_error_line = rem
                     break
                     
                 if not chunk:
@@ -3925,8 +3942,13 @@ def orchestrator_single(payload, queue_item=None):
                     cl = cl.strip()
                     if not cl: continue
 
-                    if "403" in cl or "Forbidden" in cl:
+                    cl_l = cl.lower()
+                    if "403" in cl or "forbidden" in cl_l:
                         round_has_403 = True
+                    if any(k in cl_l for k in ("no stream", "not match", "selected 0", "0 stream", "nothing selected", "no video")):
+                        round_no_stream = True
+                    if any(k in cl_l for k in ("[error]", "error:", "fail", "403", "404", "exception", "unhandled", "could not", "forbidden")):
+                        last_error_line = cl
 
                     perc = re.search(r'(\d{1,3}(?:\.\d{1,2})?)%', cl)
                     spd = re.search(r'(\d+(?:\.\d+)?\s*[KMGT]?Bps)', cl, re.IGNORECASE)
@@ -3996,6 +4018,19 @@ def orchestrator_single(payload, queue_item=None):
             if process.returncode == 0 and file_size > 20480:
                 download_success = True
                 break   # 
+
+            # If exact requested quality (e.g. 240p) wasn't found in manifest, fallback to worst/best available
+            if not quality_fallback_used and quality.lower() != 'best' and (round_no_stream or (not round_has_403 and file_size == 0)):
+                quality_fallback_used = True
+                fb_sel = "for=worst" if quality in ("240", "360") else "for=best"
+                try:
+                    sv_idx = cmd.index("--select-video")
+                    cmd[sv_idx + 1] = fb_sel
+                    skip_refresh_once = True
+                    log(f"[QUALITY FALLBACK] {quality}p not matched; retrying with {fb_sel}...")
+                    continue
+                except Exception:
+                    pass
 
             # If 403 detected and we have a refresh URL — try again
             if round_has_403 and sig_key_url:
@@ -4087,7 +4122,8 @@ def orchestrator_single(payload, queue_item=None):
                         queue_item["error"] = "Cancelled by user"
                     else:
                         queue_item["status"] = "failed"
-                        queue_item["error"] = f"Download failed (size={file_size}B)"
+                        err_detail = last_error_line[:110] if last_error_line else f"Exit {getattr(process, 'returncode', '?')}, size={file_size}B"
+                        queue_item["error"] = err_detail
             if dl_state["cancel_requested"]:
                 log("\n[DOWNLOAD CANCELLED] Operation aborted by user.")
             elif dl_state["skip_current"]:
@@ -4426,6 +4462,7 @@ def ext_enqueue():
             "origin": (raw.get("origin") or "").strip(),
             "referer": (raw.get("referer") or "").strip(),
             "userAgent": (raw.get("userAgent") or "").strip(),
+            "cookie": (raw.get("cookie") or "").strip(),
             "key": (raw.get("key") or "").strip(),
             "basePath": base_path,
             "threads": int(raw.get("threads") or 16),

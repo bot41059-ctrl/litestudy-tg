@@ -8,6 +8,7 @@ import base64
 import urllib.parse
 import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from requests.adapters import HTTPAdapter
 import re
@@ -106,6 +107,23 @@ def resolve_tool(name):
         if cand and os.path.exists(cand):
             return cand
     return name
+
+_nm3u8_caps_cache = {}
+
+def get_nm3u8_caps(nm_path):
+    if nm_path in _nm3u8_caps_cache:
+        return _nm3u8_caps_cache[nm_path]
+    caps = {"http_timeout": False, "decryption_engine": False, "realtime_decrypt": False}
+    try:
+        res = subprocess.run([nm_path, "--help"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=8)
+        out = res.stdout or ""
+        caps["http_timeout"] = "--http-request-timeout" in out
+        caps["decryption_engine"] = "--decryption-engine" in out
+        caps["realtime_decrypt"] = "--mp4-real-time-decryption" in out
+    except Exception:
+        pass
+    _nm3u8_caps_cache[nm_path] = caps
+    return caps
 
 def has_gui_display():
     if not TK_AVAILABLE:
@@ -3205,12 +3223,15 @@ def orchestrator(payload):
                             "--save-name", title
                         ]
                         
+                        nm_caps = get_nm3u8_caps(nm3u8_path)
                         if os.path.exists(ffmpeg_path):
                             cmd.extend(["--ffmpeg-binary-path", ffmpeg_path])
                         if os.path.exists(mp4decrypt_path):
                             cmd.extend(["--decryption-binary-path", mp4decrypt_path])
-                        elif parsed_keys and not shutil.which("mp4decrypt"):
+                        elif parsed_keys and not shutil.which("mp4decrypt") and nm_caps.get("decryption_engine"):
                             cmd.extend(["--decryption-engine", "FFMPEG"])
+                        if parsed_keys and nm_caps.get("realtime_decrypt"):
+                            cmd.append("--mp4-real-time-decryption")
                         for k in parsed_keys:
                             cmd.extend(["--key", k])
                         
@@ -3671,7 +3692,7 @@ def orchestrator_single(payload, queue_item=None):
     os.makedirs(base_path, exist_ok=True)
     
     quality = str(payload.get('quality', '720')).strip()
-    threads = str(payload.get('threads', '16'))
+    threads = str(payload.get('threads', '64'))
     format_type = payload.get('format', 'mp4')
     retry_count = str(payload.get('retries', '10'))
     # Note: drm_key & header_mode already initialized above (before proxy/resolver blocks)
@@ -3718,20 +3739,22 @@ def orchestrator_single(payload, queue_item=None):
     ffmpeg_path = resolve_tool("ffmpeg")
     mp4decrypt_path = resolve_tool("mp4decrypt")
     nm3u8_path = resolve_tool("N_m3u8DL-RE")
+    nm_caps = get_nm3u8_caps(nm3u8_path)
 
     cmd = [
         nm3u8_path, url,
         "-M", f"format={format_type}",
         "-mt",
         "--thread-count", str(threads),
-        "--download-retry-count", "3",
-        "--http-request-timeout", "15",
+        "--download-retry-count", "5",
         "--no-log",
         "--check-segments-count", "false",
         "--append-url-params",
         "--save-dir", base_path,
         "--save-name", title
     ]
+    if nm_caps.get("http_timeout"):
+        cmd.extend(["--http-request-timeout", "15"])
 
     if header_mode == 'muftukmall':
         cmd.extend([
@@ -3778,8 +3801,10 @@ def orchestrator_single(payload, queue_item=None):
         cmd.extend(["--ffmpeg-binary-path", ffmpeg_path])
     if os.path.exists(mp4decrypt_path):
         cmd.extend(["--decryption-binary-path", mp4decrypt_path])
-    elif drm_key and ":" in drm_key and not shutil.which("mp4decrypt"):
+    elif drm_key and ":" in drm_key and not shutil.which("mp4decrypt") and nm_caps.get("decryption_engine"):
         cmd.extend(["--decryption-engine", "FFMPEG"])
+    if drm_key and ":" in drm_key and nm_caps.get("realtime_decrypt"):
+        cmd.append("--mp4-real-time-decryption")
     if drm_key:
         # AES-128 HLS key (16-byte hex) uses --custom-hls-key
         # DASH ClearKey (kid:key format) uses --key
@@ -3817,30 +3842,75 @@ def orchestrator_single(payload, queue_item=None):
             if custom_cookie:
                 direct_hdrs["Cookie"] = custom_cookie
 
-            log(f"[DIRECT FILE] Downloading progressive {format_type.upper()} file...")
-            resp = requests.get(url, headers=direct_hdrs, stream=True, timeout=30, allow_redirects=True)
-            if resp.status_code == 200:
-                total_sz = int(resp.headers.get('content-length', 0))
-                dl_sz = 0
-                t_last = time.time()
-                bytes_last = 0
-                with open(target_direct, 'wb') as f_out:
-                    for chunk in resp.iter_content(chunk_size=262144):
+            log(f"[DIRECT FILE] Downloading progressive {format_type.upper()} file (Multi-Thread Turbo)...")
+            use_parallel = False
+            total_sz = 0
+            try:
+                probe_hdrs = {**direct_hdrs, "Range": "bytes=0-0"}
+                probe = requests.get(url, headers=probe_hdrs, stream=True, timeout=15, allow_redirects=True)
+                if probe.status_code == 206:
+                    cr = probe.headers.get("Content-Range", "")
+                    m_cr = re.search(r'/(\d+)', cr)
+                    if m_cr:
+                        total_sz = int(m_cr.group(1))
+                        use_parallel = total_sz >= (2 * 1024 * 1024)
+                elif probe.status_code == 200:
+                    total_sz = int(probe.headers.get("content-length", 0))
+                    if probe.headers.get("accept-ranges", "").lower() == "bytes" and total_sz >= (2 * 1024 * 1024):
+                        use_parallel = True
+                probe.close()
+            except Exception:
+                use_parallel = False
+
+            if use_parallel and total_sz > 0:
+                num_parts = min(12, max(4, int(threads) // 8 if str(threads).isdigit() else 8))
+                part_size = total_sz // num_parts
+                ranges = []
+                for idx_p in range(num_parts):
+                    r_start = idx_p * part_size
+                    r_end = (total_sz - 1) if idx_p == num_parts - 1 else (r_start + part_size - 1)
+                    ranges.append((r_start, r_end))
+
+                log(f"[TURBO MP4] {round(total_sz/(1024*1024), 2)} MB | {num_parts} parallel connections active")
+                with open(target_direct, "wb") as f_init:
+                    f_init.truncate(total_sz)
+
+                dl_counter = {"bytes": 0}
+                counter_lock = threading.Lock()
+                file_lock = threading.Lock()
+                t_last = [time.time()]
+                bytes_last = [0]
+
+                def _fetch_range(r_start, r_end):
+                    sess_r = requests.Session()
+                    hdrs_r = {**direct_hdrs, "Range": f"bytes={r_start}-{r_end}"}
+                    r_resp = sess_r.get(url, headers=hdrs_r, stream=True, timeout=30, allow_redirects=True)
+                    if r_resp.status_code not in (200, 206):
+                        raise RuntimeError(f"HTTP {r_resp.status_code} on range {r_start}-{r_end}")
+                    pos = r_start
+                    for chunk in r_resp.iter_content(chunk_size=524288):
                         with state_lock:
                             if dl_state["cancel_requested"] or dl_state["skip_current"]:
-                                break
+                                return
                         while dl_state["is_paused"]:
-                            time.sleep(0.4)
-                        if chunk:
-                            f_out.write(chunk)
-                            dl_sz += len(chunk)
+                            time.sleep(0.3)
+                        if not chunk:
+                            continue
+                        with file_lock:
+                            with open(target_direct, "r+b") as fw:
+                                fw.seek(pos)
+                                fw.write(chunk)
+                        pos += len(chunk)
+                        with counter_lock:
+                            dl_counter["bytes"] += len(chunk)
+                            cur_b = dl_counter["bytes"]
                             now_t = time.time()
-                            dt = max(0.05, now_t - t_last)
-                            if dt >= 0.35:
-                                bps = (dl_sz - bytes_last) / dt
+                            dt = now_t - t_last[0]
+                            if dt >= 0.3:
+                                bps = (cur_b - bytes_last[0]) / max(0.05, dt)
                                 spd_str = f"{round(bps / (1024 * 1024), 2)} MBps" if bps >= 1048576 else f"{round(bps / 1024, 1)} KBps"
-                                eta_str = format_time((total_sz - dl_sz) / bps) if (total_sz > dl_sz and bps > 0) else "00:00:00"
-                                prog_val = round((dl_sz / total_sz) * 100.0, 1) if total_sz > 0 else 50.0
+                                eta_str = format_time((total_sz - cur_b) / bps) if (total_sz > cur_b and bps > 0) else "00:00:00"
+                                prog_val = round(min(100.0, (cur_b / total_sz) * 100.0), 1)
                                 with state_lock:
                                     dl_state["file_progress"] = prog_val
                                     dl_state["overall_progress"] = prog_val
@@ -3852,13 +3922,63 @@ def orchestrator_single(payload, queue_item=None):
                                         queue_item["speed"] = spd_str
                                         queue_item["eta"] = eta_str
                                         queue_item["elapsed"] = dl_state["elapsed"]
-                                t_last = now_t
-                                bytes_last = dl_sz
-                if not dl_state["cancel_requested"] and not dl_state["skip_current"] and os.path.exists(target_direct) and os.path.getsize(target_direct) > 1024:
-                    download_success = True
-            else:
-                log(f"[ERROR] Direct file HTTP {resp.status_code}")
-                process.returncode = resp.status_code
+                                t_last[0] = now_t
+                                bytes_last[0] = cur_b
+
+                try:
+                    with ThreadPoolExecutor(max_workers=num_parts) as pool:
+                        futs = [pool.submit(_fetch_range, rs, re_) for rs, re_ in ranges]
+                        for fut in as_completed(futs):
+                            fut.result()
+                    if not dl_state["cancel_requested"] and not dl_state["skip_current"] and os.path.exists(target_direct) and os.path.getsize(target_direct) >= total_sz:
+                        download_success = True
+                except Exception as e_rng:
+                    last_error_line = str(e_rng)
+                    log(f"[WARN] Parallel MP4 fallback ({e_rng}); retrying single-stream...")
+                    use_parallel = False
+
+            if not use_parallel:
+                resp = requests.get(url, headers=direct_hdrs, stream=True, timeout=30, allow_redirects=True)
+                if resp.status_code == 200:
+                    total_sz = int(resp.headers.get('content-length', 0))
+                    dl_sz = 0
+                    t_last = time.time()
+                    bytes_last = 0
+                    with open(target_direct, 'wb') as f_out:
+                        for chunk in resp.iter_content(chunk_size=1048576):
+                            with state_lock:
+                                if dl_state["cancel_requested"] or dl_state["skip_current"]:
+                                    break
+                            while dl_state["is_paused"]:
+                                time.sleep(0.4)
+                            if chunk:
+                                f_out.write(chunk)
+                                dl_sz += len(chunk)
+                                now_t = time.time()
+                                dt = max(0.05, now_t - t_last)
+                                if dt >= 0.35:
+                                    bps = (dl_sz - bytes_last) / dt
+                                    spd_str = f"{round(bps / (1024 * 1024), 2)} MBps" if bps >= 1048576 else f"{round(bps / 1024, 1)} KBps"
+                                    eta_str = format_time((total_sz - dl_sz) / bps) if (total_sz > dl_sz and bps > 0) else "00:00:00"
+                                    prog_val = round((dl_sz / total_sz) * 100.0, 1) if total_sz > 0 else 50.0
+                                    with state_lock:
+                                        dl_state["file_progress"] = prog_val
+                                        dl_state["overall_progress"] = prog_val
+                                        dl_state["speed"] = spd_str
+                                        dl_state["eta"] = eta_str
+                                        dl_state["elapsed"] = format_time(now_t - start_time)
+                                        if queue_item is not None:
+                                            queue_item["progress"] = prog_val
+                                            queue_item["speed"] = spd_str
+                                            queue_item["eta"] = eta_str
+                                            queue_item["elapsed"] = dl_state["elapsed"]
+                                    t_last = now_t
+                                    bytes_last = dl_sz
+                    if not dl_state["cancel_requested"] and not dl_state["skip_current"] and os.path.exists(target_direct) and os.path.getsize(target_direct) > 1024:
+                        download_success = True
+                else:
+                    log(f"[ERROR] Direct file HTTP {resp.status_code}")
+                    process.returncode = resp.status_code
 
         quality_fallback_used = False
         skip_refresh_once = False
@@ -4465,7 +4585,7 @@ def ext_enqueue():
             "cookie": (raw.get("cookie") or "").strip(),
             "key": (raw.get("key") or "").strip(),
             "basePath": base_path,
-            "threads": int(raw.get("threads") or 16),
+            "threads": int(raw.get("threads") or 64),
             "retries": int(raw.get("retries") or 10)
         }
         q_item = {

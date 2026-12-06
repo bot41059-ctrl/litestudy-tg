@@ -1,9 +1,8 @@
 """Automatic installer for Google Colab / Linux environments.
 Installs Python packages from requirements.txt and downloads:
 - ffmpeg (via apt-get)
-- N_m3u8DL-RE (Linux x64)
+- N_m3u8DL-RE (v0.2.1-beta Linux x64)
 - mp4decrypt (Bento4 Linux x64)
-- cloudflared (HTTPS tunnel)
 """
 import os
 import stat
@@ -129,27 +128,11 @@ def install_mp4decrypt():
             os.remove(zip_path)
 
 
-def install_cloudflared():
-    cf_bin = "/usr/local/bin/cloudflared"
-    if os.path.exists(cf_bin) or shutil.which("cloudflared"):
-        print("cloudflared already installed.")
-        return
-    url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-    print("Downloading cloudflared:", url)
-    r = requests.get(url, timeout=90)
-    r.raise_for_status()
-    dst = cf_bin if os.access("/usr/local/bin", os.W_OK) else os.path.join(BASE_DIR, "cloudflared")
-    with open(dst, "wb") as f:
-        f.write(r.content)
-    os.chmod(dst, os.stat(dst).st_mode | stat.S_IEXEC)
-
-
 def main():
     install_python_deps()
     install_ffmpeg()
     install_nm3u8dl_re()
     install_mp4decrypt()
-    install_cloudflared()
     print("All Colab/Linux dependencies installed successfully!")
 
 

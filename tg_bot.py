@@ -5,6 +5,7 @@ downloads concurrently with N_m3u8DL-RE / parallel HTTP Range, and uploads up to
 streamable videos directly to Telegram via Pyrogram/Pyrofork MTProto.
 """
 import os
+import sys
 import re
 import json
 import time
@@ -50,6 +51,23 @@ def load_credentials():
         except Exception: pass
     if os.environ.get("TG_DELETE_AFTER_UPLOAD") is not None:
         cfg["delete_after_upload"] = os.environ["TG_DELETE_AFTER_UPLOAD"].strip().lower() in ("1", "true", "yes")
+
+    if not (cfg["api_id"] and cfg["api_hash"] and cfg["bot_token"]) and sys.stdin.isatty():
+        print("=== First-Time Telegram Bot Setup ===")
+        if not cfg["api_id"]:
+            cfg["api_id"] = input("Enter TG_API_ID: ").strip()
+        if not cfg["api_hash"]:
+            cfg["api_hash"] = input("Enter TG_API_HASH: ").strip()
+        if not cfg["bot_token"]:
+            cfg["bot_token"] = input("Enter TG_BOT_TOKEN (from @BotFather): ").strip()
+        if not cfg["chat_id"]:
+            cfg["chat_id"] = input("Enter TG_CHAT_ID (e.g. -1005698651119): ").strip()
+        try:
+            with open(TG_CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump({**cfg, "enabled": True}, f, indent=2)
+            print(f"Saved credentials to {TG_CONFIG_PATH}")
+        except Exception:
+            pass
     return cfg
 
 
@@ -777,7 +795,7 @@ async def run_tg_bot():
             if state["last_id"] == 0 and getattr(chat_obj, "pinned_message", None):
                 pm = chat_obj.pinned_message
                 if (pm.text or "").startswith("#PW_TASK"):
-                    state["last_id"] = max(0, pm.id - 1)
+                    state["last_id"] = max(0, pm.id - 10)
                 else:
                     state["last_id"] = pm.id
                 save_bot_state(state)
@@ -875,4 +893,6 @@ async def run_tg_bot():
 
 
 if __name__ == "__main__":
-    asyncio.run(run_tg_bot())
+    main_loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(main_loop)
+    main_loop.run_until_complete(run_tg_bot())

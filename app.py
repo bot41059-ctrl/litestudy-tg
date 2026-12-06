@@ -54,7 +54,7 @@ TG_CONFIG_PATH = os.path.join(APP_DIR, "tg_config.json")
 state_lock = threading.Lock()
 ext_queue_lock = threading.Lock()
 ext_queue = []
-ext_worker_running = False
+ext_max_concurrent = 3
 default_ext_base_path = os.path.join(os.path.expanduser("~"), "Downloads", "PW_Downloads")
 if os.path.exists("/content"):
     default_ext_base_path = "/content/PW_Downloads"
@@ -3537,20 +3537,49 @@ def orchestrator(payload):
 # --- Single Direct Stream Download Engine ---
 def orchestrator_single(payload, queue_item=None):
     global dl_state
-    with state_lock:
-        dl_state.update({
-            "is_downloading": True, "cancel_requested": False, "is_paused": False, 
-            "skip_current": False, "elapsed": "00:00:00", "eta": "00:00:00", 
-            "speed": "0 KB/s", "completed_items": 0, "logs": [], 
-            "overall_progress": 0.0, "file_progress": 0.0, "current_pid": None,
-            "total_selected": 1
-        })
+
+    def _is_cancelled():
         if queue_item is not None:
+            return bool(queue_item.get("cancel_requested"))
+        return bool(dl_state["cancel_requested"])
+
+    def _is_skipped():
+        if queue_item is not None:
+            return bool(queue_item.get("skip_requested"))
+        return bool(dl_state["skip_current"])
+
+    def _is_paused():
+        if queue_item is not None:
+            return bool(queue_item.get("is_paused"))
+        return bool(dl_state["is_paused"])
+
+    def _set_pid(pid):
+        if queue_item is not None:
+            queue_item["pid"] = pid
+        else:
+            with state_lock:
+                dl_state["current_pid"] = pid
+
+    with state_lock:
+        dl_state["is_downloading"] = True
+        if queue_item is None:
+            dl_state.update({
+                "cancel_requested": False, "is_paused": False,
+                "skip_current": False, "elapsed": "00:00:00", "eta": "00:00:00",
+                "speed": "0 KB/s", "completed_items": 0, "logs": [],
+                "overall_progress": 0.0, "file_progress": 0.0, "current_pid": None,
+                "total_selected": 1
+            })
+        else:
             queue_item["status"] = "downloading"
             queue_item["progress"] = 0.0
             queue_item["speed"] = "Connecting..."
             queue_item["eta"] = "Calculating..."
             queue_item["error"] = ""
+            queue_item["cancel_requested"] = False
+            queue_item["skip_requested"] = False
+            queue_item["is_paused"] = False
+            queue_item["pid"] = None
 
     start_time = time.time()
     url = (payload.get('url') or '').strip()
@@ -3702,10 +3731,21 @@ def orchestrator_single(payload, queue_item=None):
     if raw_bp and base_path != raw_bp:
         log(f"[PATH FIX] Windows path '{raw_bp}' skipped on Colab/Linux -> using {base_path}")
     os.makedirs(base_path, exist_ok=True)
+    format_type = payload.get('format', 'mp4')
+
+    # Avoid filename collisions when multiple downloads run simultaneously
+    if queue_item is not None:
+        with ext_queue_lock:
+            active_titles = {
+                it.get("active_title") for it in ext_queue
+                if it is not queue_item and it.get("status") in ("downloading", "uploading")
+            }
+            if title in active_titles or os.path.exists(os.path.join(base_path, f"{title}.{format_type}")):
+                title = f"{title}_{queue_item['id'][:4]}"
+            queue_item["active_title"] = title
     
     quality = str(payload.get('quality', '720')).strip()
     threads = str(payload.get('threads', '64'))
-    format_type = payload.get('format', 'mp4')
     retry_count = str(payload.get('retries', '10'))
     # Note: drm_key & header_mode already initialized above (before proxy/resolver blocks)
     if not drm_key:
@@ -3752,6 +3792,8 @@ def orchestrator_single(payload, queue_item=None):
     mp4decrypt_path = resolve_tool("mp4decrypt")
     nm3u8_path = resolve_tool("N_m3u8DL-RE")
     nm_caps = get_nm3u8_caps(nm3u8_path)
+    tmp_dir = os.path.join(base_path, f".tmp_{queue_item['id'] if queue_item else uuid.uuid4().hex[:6]}")
+    os.makedirs(tmp_dir, exist_ok=True)
 
     cmd = [
         nm3u8_path, url,
@@ -3762,6 +3804,7 @@ def orchestrator_single(payload, queue_item=None):
         "--no-log",
         "--check-segments-count", "false",
         "--append-url-params",
+        "--tmp-dir", tmp_dir,
         "--save-dir", base_path,
         "--save-name", title
     ]
@@ -3901,10 +3944,9 @@ def orchestrator_single(payload, queue_item=None):
                         raise RuntimeError(f"HTTP {r_resp.status_code} on range {r_start}-{r_end}")
                     pos = r_start
                     for chunk in r_resp.iter_content(chunk_size=524288):
-                        with state_lock:
-                            if dl_state["cancel_requested"] or dl_state["skip_current"]:
-                                return
-                        while dl_state["is_paused"]:
+                        if _is_cancelled() or _is_skipped():
+                            return
+                        while _is_paused():
                             time.sleep(0.3)
                         if not chunk:
                             continue
@@ -3942,7 +3984,7 @@ def orchestrator_single(payload, queue_item=None):
                         futs = [pool.submit(_fetch_range, rs, re_) for rs, re_ in ranges]
                         for fut in as_completed(futs):
                             fut.result()
-                    if not dl_state["cancel_requested"] and not dl_state["skip_current"] and os.path.exists(target_direct) and os.path.getsize(target_direct) >= total_sz:
+                    if not _is_cancelled() and not _is_skipped() and os.path.exists(target_direct) and os.path.getsize(target_direct) >= total_sz:
                         download_success = True
                 except Exception as e_rng:
                     last_error_line = str(e_rng)
@@ -3958,10 +4000,9 @@ def orchestrator_single(payload, queue_item=None):
                     bytes_last = 0
                     with open(target_direct, 'wb') as f_out:
                         for chunk in resp.iter_content(chunk_size=1048576):
-                            with state_lock:
-                                if dl_state["cancel_requested"] or dl_state["skip_current"]:
-                                    break
-                            while dl_state["is_paused"]:
+                            if _is_cancelled() or _is_skipped():
+                                break
+                            while _is_paused():
                                 time.sleep(0.4)
                             if chunk:
                                 f_out.write(chunk)
@@ -3986,7 +4027,7 @@ def orchestrator_single(payload, queue_item=None):
                                             queue_item["elapsed"] = dl_state["elapsed"]
                                     t_last = now_t
                                     bytes_last = dl_sz
-                    if not dl_state["cancel_requested"] and not dl_state["skip_current"] and os.path.exists(target_direct) and os.path.getsize(target_direct) > 1024:
+                    if not _is_cancelled() and not _is_skipped() and os.path.exists(target_direct) and os.path.getsize(target_direct) > 1024:
                         download_success = True
                 else:
                     log(f"[ERROR] Direct file HTTP {resp.status_code}")
@@ -3999,7 +4040,7 @@ def orchestrator_single(payload, queue_item=None):
         nm_env.pop("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", None)
 
         for token_round in ([] if is_direct_progressive else range(MAX_TOKEN_REFRESHES)):
-            if dl_state["cancel_requested"]:
+            if _is_cancelled() or _is_skipped():
                 break
 
             # --- Token refresh on round > 0 ---
@@ -4033,10 +4074,10 @@ def orchestrator_single(payload, queue_item=None):
                 # Small delay to let N_m3u8DL-RE detect existing segments
                 time.sleep(1.5)
 
-            log(f"[ENGINE] Starting download round {token_round + 1}...")
+            log(f"[{title}] Starting download round {token_round + 1}...")
             skip_refresh_once = False
             process = subprocess.Popen(cmd, shell=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=8192, env=nm_env)
-            with state_lock: dl_state["current_pid"] = process.pid
+            _set_pid(process.pid)
 
             current_vid_perc = 0.0
             current_aud_perc = 0.0
@@ -4047,11 +4088,14 @@ def orchestrator_single(payload, queue_item=None):
             round_no_stream = False
 
             while True:
-                with state_lock:
-                    if dl_state["cancel_requested"] or dl_state["skip_current"]:
+                if _is_cancelled() or _is_skipped():
+                    kill_process(process.pid)
+                    break
+                while _is_paused():
+                    if _is_cancelled() or _is_skipped():
                         kill_process(process.pid)
                         break
-                while dl_state["is_paused"]: time.sleep(0.5)
+                    time.sleep(0.5)
 
                 chunk = process.stdout.read(1024)
                 if not chunk and process.poll() is not None:
@@ -4138,13 +4182,13 @@ def orchestrator_single(payload, queue_item=None):
                         log(cl)
                         
             process.wait()
-            with state_lock: dl_state["current_pid"] = None
+            _set_pid(None)
 
             # --- Check result of this round ---
             target_video = os.path.join(base_path, f"{title}.{format_type}")
             file_size = os.path.getsize(target_video) if os.path.exists(target_video) else 0
 
-            if dl_state["cancel_requested"] or dl_state["skip_current"]:
+            if _is_cancelled() or _is_skipped():
                 break
 
             if process.returncode == 0 and file_size > 20480:
@@ -4243,31 +4287,32 @@ def orchestrator_single(payload, queue_item=None):
                         queue_item["error"] = f"Saved locally; TG failed: {tg_err[:80]}"
         else:
             with state_lock:
-                dl_state["file_progress"] = 0.0
-                dl_state["overall_progress"] = 0.0
+                if queue_item is None:
+                    dl_state["file_progress"] = 0.0
+                    dl_state["overall_progress"] = 0.0
                 if queue_item is not None:
-                    if dl_state["skip_current"]:
+                    if _is_skipped():
                         queue_item["status"] = "skipped"
                         queue_item["error"] = "Skipped by user"
-                    elif dl_state["cancel_requested"]:
+                    elif _is_cancelled():
                         queue_item["status"] = "cancelled"
                         queue_item["error"] = "Cancelled by user"
                     else:
                         queue_item["status"] = "failed"
                         err_detail = last_error_line[:110] if last_error_line else f"Exit {getattr(process, 'returncode', '?')}, size={file_size}B"
                         queue_item["error"] = err_detail
-            if dl_state["cancel_requested"]:
-                log("\n[DOWNLOAD CANCELLED] Operation aborted by user.")
-            elif dl_state["skip_current"]:
-                log("\n[DOWNLOAD SKIPPED] Skipped current item.")
+            if _is_cancelled():
+                log(f"\n[DOWNLOAD CANCELLED] {title} aborted by user.")
+            elif _is_skipped():
+                log(f"\n[DOWNLOAD SKIPPED] Skipped {title}.")
             elif file_size <= 20480:
-                log(f"\n[DOWNLOAD FAILED] Valid video file nahi ban saki (Size: {file_size} bytes).")
+                log(f"\n[DOWNLOAD FAILED] {title}: Valid video file nahi ban saki (Size: {file_size} bytes).")
                 if not sig_key_url:
-                    log("[REASON] Sabhi segments ne '403 Forbidden' return kiya. Link expire ho chuka hai.")
+                    log("[REASON] Sabhi segments ne '403 Forbidden' return kiya ya stream error aaya.")
                 else:
                     log("[REASON] Max refresh attempts exhausted. Naya get-signature-key link paste karo.")
             else:
-                log(f"\n[DOWNLOAD FAILED] Engine returned code {process.returncode}")
+                log(f"\n[DOWNLOAD FAILED] {title}: Engine returned code {process.returncode}")
 
     except Exception as e:
         log(f"[FATAL DIRECT ENGINE ERROR] {str(e)}")
@@ -4277,41 +4322,48 @@ def orchestrator_single(payload, queue_item=None):
                 queue_item["status"] = "failed"
                 queue_item["error"] = str(e)[:120]
     finally:
-        with state_lock:
-            dl_state["is_downloading"] = False
-            if not dl_state["cancel_requested"] and dl_state["file_progress"] >= 99.0:
-                dl_state["overall_progress"] = 100.0
-        log("\n[SYSTEM HALTED]")
-
-# --- Extension Queue Worker & API ---
-def ext_queue_worker():
-    global ext_worker_running
-    try:
-        while True:
-            while dl_state["is_downloading"]:
-                time.sleep(0.4)
-
-            next_item = None
+        if os.path.exists(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        if queue_item is not None:
+            queue_item["pid"] = None
             with ext_queue_lock:
-                for it in ext_queue:
-                    if it["status"] == "queued":
-                        next_item = it
-                        break
-                if next_item is None:
-                    ext_worker_running = False
-                    return
+                any_active = any(it["status"] in ("downloading", "uploading") for it in ext_queue if it is not queue_item)
+            with state_lock:
+                dl_state["is_downloading"] = any_active
+        else:
+            with state_lock:
+                dl_state["is_downloading"] = False
+                if not dl_state["cancel_requested"] and dl_state["file_progress"] >= 99.0:
+                    dl_state["overall_progress"] = 100.0
+        log(f"\n[TASK FINISHED] {title}")
 
-            orchestrator_single(next_item["payload"], queue_item=next_item)
+# --- Concurrent Extension Queue Pool & API ---
+def _run_ext_item(item):
+    try:
+        orchestrator_single(item["payload"], queue_item=item)
     finally:
-        with ext_queue_lock:
-            ext_worker_running = False
+        dispatch_ext_queue()
+
+def dispatch_ext_queue():
+    to_start = []
+    with ext_queue_lock:
+        active_cnt = sum(1 for it in ext_queue if it["status"] in ("downloading", "uploading"))
+        for it in ext_queue:
+            if active_cnt >= ext_max_concurrent:
+                break
+            if it["status"] == "queued":
+                it["status"] = "downloading"
+                it["cancel_requested"] = False
+                it["skip_requested"] = False
+                it["is_paused"] = False
+                it["pid"] = None
+                active_cnt += 1
+                to_start.append(it)
+    for it in to_start:
+        threading.Thread(target=_run_ext_item, args=(it,), daemon=True).start()
 
 def start_ext_worker_if_needed():
-    global ext_worker_running
-    with ext_queue_lock:
-        if not ext_worker_running:
-            ext_worker_running = True
-            threading.Thread(target=ext_queue_worker, daemon=True).start()
+    dispatch_ext_queue()
 
 @app.route('/api/ext/ping', methods=['GET'])
 def ext_ping():
@@ -4570,9 +4622,23 @@ def ext_get_queue():
         "os": os.name,
         "headless": not has_gui_display(),
         "default_path": default_ext_base_path,
+        "max_concurrent": ext_max_concurrent,
         "engine": engine,
         "queue": items_copy
     })
+
+@app.route('/api/ext/concurrency', methods=['GET', 'POST'])
+def ext_concurrency():
+    global ext_max_concurrent
+    if request.method == 'POST':
+        data = request.json or {}
+        try:
+            val = int(data.get("max_concurrent", 3))
+            ext_max_concurrent = max(1, min(5, val))
+        except Exception:
+            pass
+        dispatch_ext_queue()
+    return jsonify({"status": "ok", "max_concurrent": ext_max_concurrent})
 
 @app.route('/api/ext/enqueue', methods=['POST'])
 def ext_enqueue():
@@ -4637,60 +4703,77 @@ def ext_queue_action():
     action = (data.get("action") or "").lower()
     item_id = data.get("id")
 
-    if action == "pause":
-        with state_lock:
-            if not dl_state["is_paused"]:
-                dl_state["is_paused"] = True
-                if dl_state["current_pid"]: suspend_process(dl_state["current_pid"])
-        return jsonify({"status": "paused", "is_paused": dl_state["is_paused"]})
-
-    if action == "resume":
-        with state_lock:
-            if dl_state["is_paused"]:
-                dl_state["is_paused"] = False
-                if dl_state["current_pid"]: resume_process(dl_state["current_pid"])
-        return jsonify({"status": "resumed", "is_paused": dl_state["is_paused"]})
-
-    if action == "toggle_pause":
-        return pause_resume()
+    if action in ("pause", "resume", "toggle_pause"):
+        target_items = []
+        with ext_queue_lock:
+            for it in ext_queue:
+                if it["status"] == "downloading" and (not item_id or it["id"] == item_id):
+                    if action == "pause":
+                        it["is_paused"] = True
+                    elif action == "resume":
+                        it["is_paused"] = False
+                    else:
+                        it["is_paused"] = not bool(it.get("is_paused"))
+                    target_items.append((it.get("pid"), it["is_paused"]))
+        for pid, paused in target_items:
+            if pid:
+                if paused: suspend_process(pid)
+                else: resume_process(pid)
+        if not item_id:
+            with state_lock:
+                dl_state["is_paused"] = (action == "pause") or (action == "toggle_pause" and not dl_state["is_paused"])
+        return jsonify({"status": "ok", "is_paused": dl_state["is_paused"]})
 
     if action == "skip":
-        with state_lock:
-            dl_state["skip_current"] = True
-            dl_state["is_paused"] = False
-            if dl_state["current_pid"]:
-                resume_process(dl_state["current_pid"])
-                kill_process(dl_state["current_pid"])
+        pids = []
+        with ext_queue_lock:
+            for it in ext_queue:
+                if it["status"] == "downloading" and (not item_id or it["id"] == item_id):
+                    it["skip_requested"] = True
+                    it["is_paused"] = False
+                    if it.get("pid"):
+                        pids.append(it["pid"])
+                    if not item_id:
+                        break
+        for pid in pids:
+            resume_process(pid)
+            kill_process(pid)
         return jsonify({"status": "skipped"})
 
     if action == "cancel":
-        with state_lock:
-            dl_state["cancel_requested"] = True
-            dl_state["is_paused"] = False
-            if dl_state["current_pid"]:
-                resume_process(dl_state["current_pid"])
-                kill_process(dl_state["current_pid"])
+        pids = []
         with ext_queue_lock:
             for it in ext_queue:
-                if it["status"] == "queued":
+                if it["status"] == "downloading":
+                    it["cancel_requested"] = True
+                    it["is_paused"] = False
+                    if it.get("pid"):
+                        pids.append(it["pid"])
+                elif it["status"] == "queued":
                     it["status"] = "cancelled"
                     it["error"] = "Cancelled by user"
+        for pid in pids:
+            resume_process(pid)
+            kill_process(pid)
+        with state_lock:
+            dl_state["is_paused"] = False
         return jsonify({"status": "cancelled"})
 
     if action == "remove" and item_id:
-        skip_active = False
+        kill_pid = None
         with ext_queue_lock:
             for idx, it in enumerate(ext_queue):
                 if it["id"] == item_id:
-                    if it["status"] == "downloading":
-                        skip_active = True
+                    if it["status"] in ("downloading", "uploading"):
+                        it["cancel_requested"] = True
+                        it["is_paused"] = False
+                        kill_pid = it.get("pid")
                     else:
                         ext_queue.pop(idx)
                     break
-        if skip_active:
-            with state_lock:
-                dl_state["skip_current"] = True
-                if dl_state["current_pid"]: kill_process(dl_state["current_pid"])
+        if kill_pid:
+            resume_process(kill_pid)
+            kill_process(kill_pid)
         return jsonify({"status": "removed"})
 
     if action == "retry" and item_id:
@@ -4702,8 +4785,11 @@ def ext_queue_action():
                     it["speed"] = "Queued"
                     it["eta"] = "--:--:--"
                     it["error"] = ""
+                    it["cancel_requested"] = False
+                    it["skip_requested"] = False
+                    it["is_paused"] = False
                     break
-        start_ext_worker_if_needed()
+        dispatch_ext_queue()
         return jsonify({"status": "requeued"})
 
     if action == "clear_done":

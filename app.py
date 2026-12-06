@@ -3984,7 +3984,7 @@ def orchestrator_single(payload, queue_item=None):
         skip_refresh_once = False
         last_error_line = ""
         nm_env = os.environ.copy()
-        nm_env["DOTNET_SYSTEM_GLOBALIZATION_INVARIANT"] = "1"
+        nm_env.pop("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", None)
 
         for token_round in ([] if is_direct_progressive else range(MAX_TOKEN_REFRESHES)):
             if dl_state["cancel_requested"]:

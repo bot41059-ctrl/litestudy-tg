@@ -132,6 +132,15 @@ def has_gui_display():
         return False
     return True
 
+def sanitize_base_path(raw_path):
+    p = (raw_path or "").strip()
+    if not p:
+        return default_ext_base_path
+    if os.name != "nt":
+        if re.match(r'^[A-Za-z]:[\\/]', p) or ('\\' in p and not p.startswith('/')):
+            return default_ext_base_path
+    return p
+
 # Global State Engine
 dl_state = {
     "is_downloading": False,
@@ -3688,7 +3697,10 @@ def orchestrator_single(payload, queue_item=None):
     else:
         title = "".join(c for c in title if c.isalnum() or c in " -_").strip() or f"Direct_Video_{int(time.time())}"
         
-    base_path = (payload.get('basePath') or '').strip() or os.path.join(os.path.expanduser("~"), "Downloads")
+    raw_bp = (payload.get('basePath') or '').strip()
+    base_path = sanitize_base_path(raw_bp)
+    if raw_bp and base_path != raw_bp:
+        log(f"[PATH FIX] Windows path '{raw_bp}' skipped on Colab/Linux -> using {base_path}")
     os.makedirs(base_path, exist_ok=True)
     
     quality = str(payload.get('quality', '720')).strip()
@@ -4555,6 +4567,8 @@ def ext_get_queue():
         }
     return jsonify({
         "status": "ok",
+        "os": os.name,
+        "headless": not has_gui_display(),
         "default_path": default_ext_base_path,
         "engine": engine,
         "queue": items_copy
@@ -4570,7 +4584,7 @@ def ext_enqueue():
         url = (raw.get("url") or "").strip()
         if not url:
             continue
-        base_path = (raw.get("basePath") or "").strip() or default_ext_base_path
+        base_path = sanitize_base_path(raw.get("basePath"))
         if base_path:
             default_ext_base_path = base_path
         payload = {
